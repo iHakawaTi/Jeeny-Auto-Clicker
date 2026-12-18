@@ -1,0 +1,53 @@
+name: Build APK
+
+on:
+  push:
+    branches: [main, speed-up-accept]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - run: flutter pub get
+
+      # Supabase values come from the repo's Actions secrets SUPABASE_URL
+      # and SUPABASE_ANON_KEY. Without them the app builds in its preview
+      # mode (no real login or order history), which is enough to test
+      # the auto-accept service itself.
+      - name: Build release APK
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_ANON_KEY: ${{ secrets.SUPABASE_ANON_KEY }}
+        run: |
+          if [ -n "$SUPABASE_URL" ] && [ -n "$SUPABASE_ANON_KEY" ]; then
+            echo "Building with Supabase"
+            flutter build apk --release \
+              --dart-define=SUPABASE_URL="$SUPABASE_URL" \
+              --dart-define=SUPABASE_ANON_KEY="$SUPABASE_ANON_KEY"
+          else
+            echo "No Supabase secrets set: building in preview mode"
+            flutter build apk --release
+          fi
+          cp build/app/outputs/flutter-apk/app-release.apk jeeny-auto-clicker.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: jeeny-auto-clicker-apk
+          path: jeeny-auto-clicker.apk
+          retention-days: 14

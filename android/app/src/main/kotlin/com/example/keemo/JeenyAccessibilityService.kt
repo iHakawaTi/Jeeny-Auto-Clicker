@@ -114,11 +114,15 @@ class JeenyAccessibilityService : AccessibilityService(),
 
         if (SystemClock.elapsedRealtime() - lastAcceptTimestamp < DEBOUNCE_MS) return
 
+        // Keep the newest event's source node for the fallback root walk
+        // (the event object itself is recycled as soon as we return), so
+        // the scan looks at exactly what the old per-event scan of the
+        // latest event looked at.
+        val newSource = try { event.source } catch (_: Exception) { null }
+        safeRecycle(pendingSource)
+        pendingSource = newSource
         if (scanPending) return
         scanPending = true
-        // Keep the event's source node for the fallback root walk (the
-        // event object itself is recycled as soon as we return).
-        pendingSource = try { event.source } catch (_: Exception) { null }
         mainHandler.post(scanRunnable)
     }
 
@@ -135,11 +139,11 @@ class JeenyAccessibilityService : AccessibilityService(),
             return
         }
 
-        // Jeeny's order popup can be a separate window from
-        // rootInActiveWindow, so look at every Jeeny window, plus the
+        // Gather ALL visible window roots — Jeeny's order popup can be a
+        // separate window from rootInActiveWindow. Also fall back to the
         // event source's root (SmartCaptain's fallback for when
         // getRootInActiveWindow() returns null on a fresh popup).
-        val roots = collectJeenyRoots(source)
+        val roots = collectAllRoots(source)
         if (roots.isEmpty()) return
         // One pass over each window: reads the text AND notes any
         // Accept-button candidates, so a match needs no second walk.
@@ -147,9 +151,7 @@ class JeenyAccessibilityService : AccessibilityService(),
         try {
             val sb = StringBuilder()
             for (r in roots) {
-                val candidates = mutableListOf<Pair<String, AccessibilityNodeInfo>>()
-                scanTree(r, sb, candidates)
-                candidatesPerRoot.add(candidates)
+                candidatesPerRoot.add(scanTree(r, sb))
             }
             val screenText = sb.toString()
             if (screenText.isEmpty()) return
@@ -283,27 +285,47 @@ class JeenyAccessibilityService : AccessibilityService(),
 
     // -------- Screen scraping --------
 
+    private class Candidate(
+        val label: String,
+        val node: AccessibilityNodeInfo,
+        val path: IntArray
+    )
+
     /** One walk over a window's tree. Appends every node's text and
      *  contentDescription to [sb] in the same order as before, and at the
      *  same time notes Accept-button candidates (by text, contentDescription
      *  or viewId, case-insensitive substring). Before, the tree was walked
      *  once for text and a second time for the button, and each child read
-     *  can be a cross-process call. */
+     *  can be a cross-process call.
+     *
+     *  The candidates come back in exactly the order the old
+     *  collectMatchingNodes produced them (its stack visited children
+     *  last-to-first, skipped nodes deeper than 60 and stopped at 24), so
+     *  the same button gets clicked first. */
     private fun scanTree(
         root: AccessibilityNodeInfo,
-        sb: StringBuilder,
-        candidates: MutableList<Pair<String, AccessibilityNodeInfo>>
-    ) {
-        visitNode(root, 0, sb, candidates)
+        sb: StringBuilder
+    ): MutableList<Pair<String, AccessibilityNodeInfo>> {
+        val found = mutableListOf<Candidate>()
+        visitNode(root, IntArray(0), sb, found)
+        if (found.isEmpty()) return mutableListOf()
+        found.sortWith(OLD_SCAN_ORDER)
+        val out = mutableListOf<Pair<String, AccessibilityNodeInfo>>()
+        for ((i, c) in found.withIndex()) {
+            if (i < MAX_CANDIDATES) out.add(c.label to c.node)
+            else if (c.node !== root) safeRecycle(c.node)
+        }
+        return out
     }
 
     /** Returns true if [node] was kept as a candidate (so the caller must
-     *  not recycle it yet). */
+     *  not recycle it yet). [path] is the child-index path from the root;
+     *  its size is the node's depth. */
     private fun visitNode(
         node: AccessibilityNodeInfo,
-        depth: Int,
+        path: IntArray,
         sb: StringBuilder,
-        candidates: MutableList<Pair<String, AccessibilityNodeInfo>>
+        found: MutableList<Candidate>
     ): Boolean {
         val text = node.text
         val desc = node.contentDescription
@@ -311,17 +333,17 @@ class JeenyAccessibilityService : AccessibilityService(),
         if (!desc.isNullOrEmpty()) sb.append(desc).append(" ")
 
         var kept = false
-        if (depth <= CANDIDATE_DEPTH_BUDGET && candidates.size < MAX_CANDIDATES) {
+        if (path.size <= CANDIDATE_DEPTH_BUDGET) {
             val label = matchAcceptLabel(text, desc, node.viewIdResourceName)
             if (label != null) {
-                candidates.add(label to node)
+                found.add(Candidate(label, node, path))
                 kept = true
             }
         }
 
         for (i in 0 until node.childCount) {
             val child = node.getChild(i) ?: continue
-            if (!visitNode(child, depth + 1, sb, candidates)) safeRecycle(child)
+            if (!visitNode(child, path + i, sb, found)) safeRecycle(child)
         }
         return kept
     }
@@ -418,26 +440,19 @@ class JeenyAccessibilityService : AccessibilityService(),
         return WHITESPACE.replace(sb.toString(), " ")
     }
 
-    /** Root of every visible Jeeny window, plus the event source's root
-     *  (the order popup may be a separate window). Windows from other apps,
-     *  the status bar, the keyboard and our own bubble are skipped: reading
-     *  them cost time on every event, and their numbers (wallet balance,
-     *  Wi-Fi speed) were the ones being misread as fares. */
-    private fun collectJeenyRoots(source: AccessibilityNodeInfo?): List<AccessibilityNodeInfo> {
+    /** Gather every visible window's root node PLUS the event source's
+     *  root (order popup may be a separate window). Same windows, same
+     *  order as before. */
+    private fun collectAllRoots(source: AccessibilityNodeInfo?): List<AccessibilityNodeInfo> {
         val out = mutableListOf<AccessibilityNodeInfo>()
-        fun addIfWatched(r: AccessibilityNodeInfo?) {
+        fun addRoot(r: AccessibilityNodeInfo?) {
             if (r == null) return
-            val pkg = r.packageName?.toString()
-            if (pkg != null && pkg in WATCHED_PACKAGES && !out.contains(r)) {
-                out.add(r)
-            } else {
-                safeRecycle(r)
-            }
+            if (!out.contains(r)) out.add(r) else safeRecycle(r)
         }
 
         // 1. Primary: root of the currently focused window
         try {
-            addIfWatched(rootInActiveWindow)
+            addRoot(rootInActiveWindow)
         } catch (e: Exception) {
             logW("active root error: ${e.message}")
         }
@@ -451,7 +466,7 @@ class JeenyAccessibilityService : AccessibilityService(),
                 val parent = src?.parent ?: break
                 src = parent
             }
-            addIfWatched(src)
+            addRoot(src)
         } catch (e: Exception) {
             logW("event.source walk-up error: ${e.message}")
         }
@@ -459,7 +474,7 @@ class JeenyAccessibilityService : AccessibilityService(),
         // 3. All other visible windows
         try {
             val ws = windows ?: return out
-            for (w in ws) addIfWatched(w.root)
+            for (w in ws) addRoot(w.root)
         } catch (e: Exception) {
             logW("windows enumeration error: ${e.message}")
         }
@@ -980,9 +995,6 @@ class JeenyAccessibilityService : AccessibilityService(),
     companion object {
         const val PREFS_NAME = "JeenyAutoAcceptPrefs"
 
-        /** Same list as android:packageNames in accessibility_service_config.xml. */
-        private val WATCHED_PACKAGES = setOf("me.com.easytaxista", "com.android.chrome")
-
         // Only run fare/pickup extraction if the screen looks like an
         // order popup.
         private val ORDER_CONTEXT_KEYWORDS = listOf(
@@ -1025,6 +1037,16 @@ class JeenyAccessibilityService : AccessibilityService(),
         )
         private const val CANDIDATE_DEPTH_BUDGET = 60
         private const val MAX_CANDIDATES = 24
+
+        /** Order the old stack-based scan visited nodes in: a parent
+         *  before its children, and among siblings the LAST child first. */
+        private val OLD_SCAN_ORDER = Comparator<Candidate> { a, b ->
+            val n = minOf(a.path.size, b.path.size)
+            for (i in 0 until n) {
+                if (a.path[i] != b.path[i]) return@Comparator b.path[i] - a.path[i]
+            }
+            a.path.size - b.path.size
+        }
 
         // Regexes compiled once instead of on every accessibility event.
         private const val CURRENCY =
