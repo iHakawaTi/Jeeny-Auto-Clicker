@@ -69,6 +69,10 @@ class JeenyAccessibilityService : AccessibilityService(),
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacks(scanRunnable)
+        scanPending = false
+        safeRecycle(pendingSource)
+        pendingSource = null
         try {
             prefs.unregisterOnSharedPreferenceChangeListener(this)
         } catch (_: Exception) {}
@@ -87,6 +91,16 @@ class JeenyAccessibilityService : AccessibilityService(),
         }
     }
 
+    // Coalescing: with notificationTimeout = 0 Android hands us every
+    // event the moment it happens, and an order popup animating in fires
+    // a burst of them. Each event only schedules a scan; while one is
+    // already queued, further events are dropped, because the scan reads
+    // the live screen and so always sees the newest state anyway.
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var scanPending = false
+    private var pendingSource: AccessibilityNodeInfo? = null
+    private val scanRunnable = Runnable { runScan() }
+
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (event == null) return
         if (!prefs.getBoolean("is_enabled", false)) return
@@ -100,17 +114,43 @@ class JeenyAccessibilityService : AccessibilityService(),
 
         if (SystemClock.elapsedRealtime() - lastAcceptTimestamp < DEBOUNCE_MS) return
 
-        // Gather ALL visible window roots — Jeeny's order popup can be a
-        // separate window from rootInActiveWindow. Also fall back to
-        // event.getSource() walking up to root (SmartCaptain's fallback
-        // for the case where getRootInActiveWindow() returns null on
-        // freshly-appearing popup windows).
-        val roots = collectAllRoots(event)
+        if (scanPending) return
+        scanPending = true
+        // Keep the event's source node for the fallback root walk (the
+        // event object itself is recycled as soon as we return).
+        pendingSource = try { event.source } catch (_: Exception) { null }
+        mainHandler.post(scanRunnable)
+    }
+
+    private fun runScan() {
+        scanPending = false
+        val source = pendingSource
+        pendingSource = null
+        if (!prefs.getBoolean("is_enabled", false)) {
+            safeRecycle(source)
+            return
+        }
+        if (SystemClock.elapsedRealtime() - lastAcceptTimestamp < DEBOUNCE_MS) {
+            safeRecycle(source)
+            return
+        }
+
+        // Jeeny's order popup can be a separate window from
+        // rootInActiveWindow, so look at every Jeeny window, plus the
+        // event source's root (SmartCaptain's fallback for when
+        // getRootInActiveWindow() returns null on a fresh popup).
+        val roots = collectJeenyRoots(source)
         if (roots.isEmpty()) return
-        val root = roots[0]
+        // One pass over each window: reads the text AND notes any
+        // Accept-button candidates, so a match needs no second walk.
+        val candidatesPerRoot = ArrayList<MutableList<Pair<String, AccessibilityNodeInfo>>>(roots.size)
         try {
             val sb = StringBuilder()
-            for (r in roots) collectNodeText(r, sb)
+            for (r in roots) {
+                val candidates = mutableListOf<Pair<String, AccessibilityNodeInfo>>()
+                scanTree(r, sb, candidates)
+                candidatesPerRoot.add(candidates)
+            }
             val screenText = sb.toString()
             if (screenText.isEmpty()) return
 
@@ -120,21 +160,16 @@ class JeenyAccessibilityService : AccessibilityService(),
             // Only run fare/pickup extraction if the screen looks like an
             // order popup — otherwise the driver's wallet balance ("JOD 8.29")
             // or Wi-Fi speed ("KB/S 1.99") gets misread as an order fare.
-            val orderContextKeywords = listOf(
-                "accept", "قبول", "pickup", "طلب", "ride offer", "trip offer",
-                "new ride", "new trip", "arriving", "away", "بعد", "تبعد",
-                "رحلة جديدة", "طلب جديد", "توصيلة"
-            )
             val lowerText = screenText.lowercase()
-            val hasOrderContext = orderContextKeywords.any { lowerText.contains(it) }
+            val hasOrderContext = ORDER_CONTEXT_KEYWORDS.any { lowerText.contains(it) }
+            if (!hasOrderContext) return
 
-            val fare = if (hasOrderContext) parseFare(screenText) else null
-            val time = if (hasOrderContext) parsePickupTime(screenText) else null
+            val norm = normalizeForParsing(screenText)
+            val fare = parseFare(norm)
+            val time = parsePickupTime(norm)
 
             // Only log when we found something worth caring about, to keep
-            // production logcat quiet. Detailed screen dumps were removed
-            // once the fare/pickup parsers were confirmed working on
-            // real Jeeny orders.
+            // production logcat quiet.
             if (fare != null || time != null) {
                 logD("Screen -> fare=$fare pickup=$time orderCtx=$hasOrderContext")
             }
@@ -142,9 +177,11 @@ class JeenyAccessibilityService : AccessibilityService(),
             if (fare != null && time != null &&
                 fare >= minFare && time <= maxPickupMins
             ) {
-                logI("MATCH: fare=$fare>=$minFare pickup=$time<=$maxPickupMins")
-                if (attemptClickAcceptButtonAcrossRoots(roots)) {
+                if (attemptClickAcceptButtonAcrossRoots(candidatesPerRoot)) {
                     lastAcceptTimestamp = SystemClock.elapsedRealtime()
+                    // Logging and bookkeeping happen after the tap, so they
+                    // never delay it.
+                    logI("MATCH: fare=$fare>=$minFare pickup=$time<=$maxPickupMins")
                     val ts = System.currentTimeMillis()
                     prefs.edit()
                         .putString("last_accepted_fare", "$fare JOD")
@@ -157,6 +194,7 @@ class JeenyAccessibilityService : AccessibilityService(),
                     queuePendingOrder(fare, time, screenText.take(500), ts)
                     logI("CLICKED ACCEPT")
                 } else {
+                    logI("MATCH: fare=$fare>=$minFare pickup=$time<=$maxPickupMins")
                     logW(
                         "MATCH but no button node found. Screen dump: '${
                             screenText.take(400)
@@ -167,8 +205,14 @@ class JeenyAccessibilityService : AccessibilityService(),
         } catch (e: Exception) {
             logE("onAccessibilityEvent error: ${e.message}")
         } finally {
-            try { root.recycle() } catch (_: Exception) {}
+            for (list in candidatesPerRoot) for ((_, n) in list) safeRecycle(n)
+            for (r in roots) safeRecycle(r)
         }
+    }
+
+    private fun safeRecycle(n: AccessibilityNodeInfo?) {
+        if (n == null) return
+        try { n.recycle() } catch (_: Exception) {}
     }
 
     override fun onInterrupt() {
@@ -239,71 +283,104 @@ class JeenyAccessibilityService : AccessibilityService(),
 
     // -------- Screen scraping --------
 
-    private fun collectNodeText(node: AccessibilityNodeInfo?, sb: StringBuilder) {
-        if (node == null) return
-        if (!node.text.isNullOrEmpty()) sb.append(node.text).append(" ")
-        if (!node.contentDescription.isNullOrEmpty()) sb.append(node.contentDescription).append(" ")
-        for (i in 0 until node.childCount) {
-            val child = node.getChild(i)
-            if (child != null) {
-                collectNodeText(child, sb)
-                try { child.recycle() } catch (_: Exception) {}
-            }
-        }
+    /** One walk over a window's tree. Appends every node's text and
+     *  contentDescription to [sb] in the same order as before, and at the
+     *  same time notes Accept-button candidates (by text, contentDescription
+     *  or viewId, case-insensitive substring). Before, the tree was walked
+     *  once for text and a second time for the button, and each child read
+     *  can be a cross-process call. */
+    private fun scanTree(
+        root: AccessibilityNodeInfo,
+        sb: StringBuilder,
+        candidates: MutableList<Pair<String, AccessibilityNodeInfo>>
+    ) {
+        visitNode(root, 0, sb, candidates)
     }
 
-    private fun parseFare(text: String): Double? {
-        // Normalize before matching (mirrors SmartCaptain's text_normalizer.dart)
-        val norm = normalizeForParsing(text)
+    /** Returns true if [node] was kept as a candidate (so the caller must
+     *  not recycle it yet). */
+    private fun visitNode(
+        node: AccessibilityNodeInfo,
+        depth: Int,
+        sb: StringBuilder,
+        candidates: MutableList<Pair<String, AccessibilityNodeInfo>>
+    ): Boolean {
+        val text = node.text
+        val desc = node.contentDescription
+        if (!text.isNullOrEmpty()) sb.append(text).append(" ")
+        if (!desc.isNullOrEmpty()) sb.append(desc).append(" ")
 
+        var kept = false
+        if (depth <= CANDIDATE_DEPTH_BUDGET && candidates.size < MAX_CANDIDATES) {
+            val label = matchAcceptLabel(text, desc, node.viewIdResourceName)
+            if (label != null) {
+                candidates.add(label to node)
+                kept = true
+            }
+        }
+
+        for (i in 0 until node.childCount) {
+            val child = node.getChild(i) ?: continue
+            if (!visitNode(child, depth + 1, sb, candidates)) safeRecycle(child)
+        }
+        return kept
+    }
+
+    /** Same matching rules as the old collectMatchingNodes: label targets
+     *  in specificity order first, then known viewId keywords
+     *  (SmartCaptain's accept_button, btn_accept, ...). */
+    private fun matchAcceptLabel(
+        text: CharSequence?,
+        desc: CharSequence?,
+        viewId: String?
+    ): String? {
+        val t = text?.toString()?.lowercase().orEmpty()
+        val d = desc?.toString()?.lowercase().orEmpty()
+        if (t.isNotEmpty() || d.isNotEmpty()) {
+            for (i in LOWER_TARGETS.indices) {
+                val target = LOWER_TARGETS[i]
+                if (target.isEmpty()) continue
+                if (t.contains(target) || d.contains(target)) return ACCEPT_TARGETS[i]
+            }
+        }
+        val vid = viewId?.lowercase().orEmpty()
+        if (vid.isNotEmpty()) {
+            for (k in VIEW_ID_KEYWORDS) {
+                if (vid.contains(k)) return "<viewId:$k>"
+            }
+        }
+        return null
+    }
+
+    /** [norm] must already be normalizeForParsing()'d. Patterns are
+     *  compiled once (see companion) instead of on every event. */
+    private fun parseFare(norm: String): Double? {
         // 1. Currency-specific patterns (highest priority — most reliable)
         //    Number before or after a currency word: matches "5.50 JOD",
         //    "JOD 5.50", "5,50 JD", "٥.٥٠ JD" (after Arabic digit normalization).
-        val currency = "(?:JOD|JD|JDs|د\\.?أ|دينار|SAR|SR|AED|DHS?|EGP|LE|KWD|BHD|QAR|IQD|LBP|MAD|SDG|ريال|درهم|جنيه)"
-        val fareBeforeUnit = Pattern.compile(
-            "(\\d+(?:[.,]\\d+)?)\\s*$currency\\b",
-            Pattern.CASE_INSENSITIVE
-        )
-        val fareAfterUnit = Pattern.compile(
-            "\\b$currency\\s*[:\\-]?\\s*(\\d+(?:[.,]\\d+)?)",
-            Pattern.CASE_INSENSITIVE
-        )
-        fareBeforeUnit.matcher(norm).takeIf { it.find() }?.group(1)?.let {
+        FARE_BEFORE_UNIT.matcher(norm).takeIf { it.find() }?.group(1)?.let {
             return it.replace(',', '.').toDoubleOrNull()
         }
-        fareAfterUnit.matcher(norm).takeIf { it.find() }?.group(1)?.let {
+        FARE_AFTER_UNIT.matcher(norm).takeIf { it.find() }?.group(1)?.let {
             return it.replace(',', '.').toDoubleOrNull()
         }
 
         // 2. Contextual fallback: a decimal number near "fare" / "price" /
         //    "أجرة" / "سعر" / "المبلغ"
-        val contextual = Pattern.compile(
-            "(?:fare|price|amount|أجرة|سعر|المبلغ|مبلغ|سِعر)\\s*[:\\-]?\\s*(\\d+(?:[.,]\\d+)?)",
-            Pattern.CASE_INSENSITIVE
-        )
-        contextual.matcher(norm).takeIf { it.find() }?.group(1)?.let {
+        FARE_CONTEXTUAL.matcher(norm).takeIf { it.find() }?.group(1)?.let {
             return it.replace(',', '.').toDoubleOrNull()
         }
 
         return null
     }
 
-    private fun parsePickupTime(text: String): Int? {
-        val norm = normalizeForParsing(text)
-
+    /** [norm] must already be normalizeForParsing()'d. */
+    private fun parsePickupTime(norm: String): Int? {
         // 1. Minutes with unit words in EN/AR (including colloquial spellings)
-        val timeRegex = Pattern.compile(
-            "(\\d+)\\s*(?:mins?|minutes?|min\\.?|m\\b|دقيقة|دقائق|دقيقه|دقايق|دقيقه|دق|د\\b)",
-            Pattern.CASE_INSENSITIVE
-        )
-        timeRegex.matcher(norm).takeIf { it.find() }?.group(1)?.toIntOrNull()?.let { return it }
+        TIME_WITH_UNIT.matcher(norm).takeIf { it.find() }?.group(1)?.toIntOrNull()?.let { return it }
 
         // 2. Contextual: "eta 5", "pickup 3", "بعد 4"
-        val ctx = Pattern.compile(
-            "(?:eta|pickup|arrive|arriving|away|في|بعد|تبعد)\\s*[:\\-]?\\s*(\\d+)",
-            Pattern.CASE_INSENSITIVE
-        )
-        ctx.matcher(norm).takeIf { it.find() }?.group(1)?.toIntOrNull()?.let { return it }
+        TIME_CONTEXTUAL.matcher(norm).takeIf { it.find() }?.group(1)?.toIntOrNull()?.let { return it }
 
         return null
     }
@@ -338,25 +415,43 @@ class JeenyAccessibilityService : AccessibilityService(),
             sb.append(c)
         }
         // Collapse whitespace runs
-        return sb.toString().replace(Regex("\\s+"), " ")
+        return WHITESPACE.replace(sb.toString(), " ")
     }
 
-    /** Gather every visible window's root node PLUS the event source's
-     *  ancestor chain (order popup may be a separate window). */
-    private fun collectAllRoots(event: AccessibilityEvent): List<AccessibilityNodeInfo> {
+    /** Root of every visible Jeeny window, plus the event source's root
+     *  (the order popup may be a separate window). Windows from other apps,
+     *  the status bar, the keyboard and our own bubble are skipped: reading
+     *  them cost time on every event, and their numbers (wallet balance,
+     *  Wi-Fi speed) were the ones being misread as fares. */
+    private fun collectJeenyRoots(source: AccessibilityNodeInfo?): List<AccessibilityNodeInfo> {
         val out = mutableListOf<AccessibilityNodeInfo>()
+        fun addIfWatched(r: AccessibilityNodeInfo?) {
+            if (r == null) return
+            val pkg = r.packageName?.toString()
+            if (pkg != null && pkg in WATCHED_PACKAGES && !out.contains(r)) {
+                out.add(r)
+            } else {
+                safeRecycle(r)
+            }
+        }
 
         // 1. Primary: root of the currently focused window
-        val primary = rootInActiveWindow
-        if (primary != null) out.add(primary)
+        try {
+            addIfWatched(rootInActiveWindow)
+        } catch (e: Exception) {
+            logW("active root error: ${e.message}")
+        }
 
-        // 2. Fallback: walk up from event.getSource() to find its root.
+        // 2. Fallback: walk up from the event source to find its root.
         //    This is SmartCaptain's exact recipe for catching popups that
         //    don't register as the "active" window.
         try {
-            var src: AccessibilityNodeInfo? = event.source
-            while (src?.parent != null) src = src.parent
-            if (src != null && !out.contains(src)) out.add(src)
+            var src: AccessibilityNodeInfo? = source
+            while (true) {
+                val parent = src?.parent ?: break
+                src = parent
+            }
+            addIfWatched(src)
         } catch (e: Exception) {
             logW("event.source walk-up error: ${e.message}")
         }
@@ -364,10 +459,7 @@ class JeenyAccessibilityService : AccessibilityService(),
         // 3. All other visible windows
         try {
             val ws = windows ?: return out
-            for (w in ws) {
-                val r = w.root ?: continue
-                if (!out.contains(r)) out.add(r)
-            }
+            for (w in ws) addIfWatched(w.root)
         } catch (e: Exception) {
             logW("windows enumeration error: ${e.message}")
         }
@@ -375,125 +467,38 @@ class JeenyAccessibilityService : AccessibilityService(),
     }
 
     private fun attemptClickAcceptButtonAcrossRoots(
-        roots: List<AccessibilityNodeInfo>
+        candidatesPerRoot: List<List<Pair<String, AccessibilityNodeInfo>>>
     ): Boolean {
-        for (r in roots) {
-            if (attemptClickAcceptButton(r)) return true
+        for (matches in candidatesPerRoot) {
+            if (attemptClickAcceptButton(matches)) return true
         }
         return false
     }
 
-    private fun attemptClickAcceptButton(node: AccessibilityNodeInfo): Boolean {
-        // Massively expanded button target list — matches SmartCaptain's
-        // full coverage of accept-button label variations across ride-share
-        // apps. `safeTargets` are specific enough that a synthetic gesture
-        // fallback is safe (no chance of hitting "Accept Terms"). Plain
-        // "Accept" / "قبول" only get ACTION_CLICK, never a synthetic tap.
-        val safeTargets = setOf(
-            // English
-            "Accept Offer", "Accept offer", "ACCEPT OFFER",
-            "Accept Order", "Accept order", "ACCEPT ORDER",
-            "Accept Ride",  "Accept ride",  "ACCEPT RIDE",
-            "Accept Trip",  "Accept trip",  "ACCEPT TRIP",
-            "Accept Request", "Accept request",
-            "Accept Bid",   "Accept bid",
-            // Arabic
-            "قبول العرض",
-            "قبول الطلب",
-            "قبول الرحلة",
-            "تأكيد الطلب",
-            "تأكيد العرض",
-            "تأكيد الرحلة"
-        )
-        val targets = safeTargets.toList() + listOf(
-            // Fallbacks (safe-strategy-only)
-            "Accept", "ACCEPT", "accept",
-            "قبول"
-        )
-
-        // Custom BFS that inspects BOTH text and contentDescription on
-        // every node in the subtree. findAccessibilityNodeInfosByText
-        // only searches `text`, and Chrome (and many native apps) put
-        // the button label in `contentDescription` instead.
-        val matches = mutableListOf<Pair<String, AccessibilityNodeInfo>>()
-        collectMatchingNodes(node, targets, matches, depthBudget = 60)
-
+    /** `SAFE_TARGETS` are specific enough that a synthetic gesture
+     *  fallback is safe (no chance of hitting "Accept Terms"). Plain
+     *  "Accept" / "قبول" only get ACTION_CLICK, never a synthetic tap. */
+    private fun attemptClickAcceptButton(
+        matches: List<Pair<String, AccessibilityNodeInfo>>
+    ): Boolean {
         if (matches.isEmpty()) return false
-        logD("custom scan found ${matches.size} candidate node(s)")
 
         // ViewId matches first — most reliable when the button is
         // semantically named by the target app.
-        val viewIdMatches = matches.filter { it.first.startsWith("<viewId:") }
-        for ((matchedTarget, n) in viewIdMatches) {
+        for ((matchedTarget, n) in matches) {
+            if (!matchedTarget.startsWith("<viewId:")) continue
             if (tryClickInFourWays(n, matchedTarget, aggressive = true)) return true
         }
         // Then text matches in specificity order.
-        for (target in targets) {
-            val aggressive = target in safeTargets
+        for (target in ACCEPT_TARGETS) {
+            val aggressive = target in SAFE_TARGETS
             for ((matchedTarget, n) in matches) {
                 if (matchedTarget != target) continue
                 if (tryClickInFourWays(n, target, aggressive)) return true
             }
         }
+        logD("scan had ${matches.size} candidate node(s), none clicked")
         return false
-    }
-
-    /** BFS over the tree collecting nodes whose text, contentDescription,
-     *  OR viewIdResourceName matches any target — plus known viewId
-     *  keywords used by SmartCaptain (accept_button, btn_accept, etc).
-     *  Case-insensitive substring matching. */
-    private fun collectMatchingNodes(
-        root: AccessibilityNodeInfo,
-        targets: List<String>,
-        out: MutableList<Pair<String, AccessibilityNodeInfo>>,
-        depthBudget: Int
-    ) {
-        val lowerTargets = targets.map { it.lowercase() }
-        // viewId keywords extracted from SmartCaptain's decompiled binary
-        val viewIdKeywords = listOf(
-            "accept_button", "btn_accept", "accept_offer", "accept_order",
-            "accept_ride", "accept_trip", "ride_accept", "trip_accept",
-            "offer_accept", "take_order", "bottom_sheet_accept",
-            "confirm_order", "start_ride"
-        )
-        val stack = ArrayDeque<Pair<AccessibilityNodeInfo, Int>>()
-        stack.addLast(root to 0)
-
-        while (stack.isNotEmpty() && out.size < 24) {
-            val (n, depth) = stack.removeLast()
-            if (depth > depthBudget) continue
-
-            val text = n.text?.toString()?.lowercase().orEmpty()
-            val desc = n.contentDescription?.toString()?.lowercase().orEmpty()
-            val vid = n.viewIdResourceName?.lowercase().orEmpty()
-
-            var matched = false
-            // Text/contentDescription match against label targets
-            for (i in lowerTargets.indices) {
-                val t = lowerTargets[i]
-                if (t.isEmpty()) continue
-                if (text.contains(t) || desc.contains(t)) {
-                    out.add(targets[i] to n)
-                    matched = true
-                    break
-                }
-            }
-            // ViewId match (independent of text — catches buttons with no
-            // visible label but a semantic ID like "btn_accept_offer")
-            if (!matched && vid.isNotEmpty()) {
-                for (k in viewIdKeywords) {
-                    if (vid.contains(k)) {
-                        out.add("<viewId:$k>" to n)
-                        break
-                    }
-                }
-            }
-
-            for (i in 0 until n.childCount) {
-                val child = n.getChild(i) ?: continue
-                stack.addLast(child to (depth + 1))
-            }
-        }
     }
 
     /**
@@ -536,16 +541,9 @@ class JeenyAccessibilityService : AccessibilityService(),
         //      apps like Jeeny with strict touch handlers register it as a
         //      genuine instantaneous tap, not a long-press.
 
-        val clickTarget = findClickableAncestor(node) ?: node
-        val bounds = android.graphics.Rect().also { clickTarget.getBoundsInScreen(it) }
-        logD(
-            "  candidate: text='${node.text}' cls='${node.className}' " +
-                "clickable=${node.isClickable}"
-        )
-        logD(
-            "  clickTarget: cls='${clickTarget.className}' " +
-                "clickable=${clickTarget.isClickable} bounds=$bounds"
-        )
+        // The click is tried first; the bounds lookup and debug logging only
+        // happen if we fall through to the gesture, so they never delay a
+        // tap that ACTION_CLICK can already deliver.
 
         // 1. Direct ACTION_CLICK on the node if clickable
         if (node.isClickable &&
@@ -580,6 +578,17 @@ class JeenyAccessibilityService : AccessibilityService(),
             logD("  no ACTION_CLICK strategy fired for '$forTarget' (non-aggressive)")
             return false
         }
+
+        val clickTarget = findClickableAncestor(node) ?: node
+        val bounds = android.graphics.Rect().also { clickTarget.getBoundsInScreen(it) }
+        logD(
+            "  candidate: text='${node.text}' cls='${node.className}' " +
+                "clickable=${node.isClickable}"
+        )
+        logD(
+            "  clickTarget: cls='${clickTarget.className}' " +
+                "clickable=${clickTarget.isClickable} bounds=$bounds"
+        )
 
         // 4. Synthetic 1-millisecond tap at the button's center coords.
         //    This is the SmartCaptain trick — Jeeny's touch handler
@@ -970,6 +979,78 @@ class JeenyAccessibilityService : AccessibilityService(),
 
     companion object {
         const val PREFS_NAME = "JeenyAutoAcceptPrefs"
+
+        /** Same list as android:packageNames in accessibility_service_config.xml. */
+        private val WATCHED_PACKAGES = setOf("me.com.easytaxista", "com.android.chrome")
+
+        // Only run fare/pickup extraction if the screen looks like an
+        // order popup.
+        private val ORDER_CONTEXT_KEYWORDS = listOf(
+            "accept", "قبول", "pickup", "طلب", "ride offer", "trip offer",
+            "new ride", "new trip", "arriving", "away", "بعد", "تبعد",
+            "رحلة جديدة", "طلب جديد", "توصيلة"
+        )
+
+        // Massively expanded button target list — matches SmartCaptain's
+        // full coverage of accept-button label variations.
+        private val SAFE_TARGETS = setOf(
+            // English
+            "Accept Offer", "Accept offer", "ACCEPT OFFER",
+            "Accept Order", "Accept order", "ACCEPT ORDER",
+            "Accept Ride",  "Accept ride",  "ACCEPT RIDE",
+            "Accept Trip",  "Accept trip",  "ACCEPT TRIP",
+            "Accept Request", "Accept request",
+            "Accept Bid",   "Accept bid",
+            // Arabic
+            "قبول العرض",
+            "قبول الطلب",
+            "قبول الرحلة",
+            "تأكيد الطلب",
+            "تأكيد العرض",
+            "تأكيد الرحلة"
+        )
+        private val ACCEPT_TARGETS: List<String> = SAFE_TARGETS.toList() + listOf(
+            // Fallbacks (safe-strategy-only)
+            "Accept", "ACCEPT", "accept",
+            "قبول"
+        )
+        private val LOWER_TARGETS: List<String> = ACCEPT_TARGETS.map { it.lowercase() }
+
+        // viewId keywords extracted from SmartCaptain's decompiled binary
+        private val VIEW_ID_KEYWORDS = listOf(
+            "accept_button", "btn_accept", "accept_offer", "accept_order",
+            "accept_ride", "accept_trip", "ride_accept", "trip_accept",
+            "offer_accept", "take_order", "bottom_sheet_accept",
+            "confirm_order", "start_ride"
+        )
+        private const val CANDIDATE_DEPTH_BUDGET = 60
+        private const val MAX_CANDIDATES = 24
+
+        // Regexes compiled once instead of on every accessibility event.
+        private const val CURRENCY =
+            "(?:JOD|JD|JDs|د\\.?أ|دينار|SAR|SR|AED|DHS?|EGP|LE|KWD|BHD|QAR|IQD|LBP|MAD|SDG|ريال|درهم|جنيه)"
+        private val FARE_BEFORE_UNIT: Pattern = Pattern.compile(
+            "(\\d+(?:[.,]\\d+)?)\\s*$CURRENCY\\b",
+            Pattern.CASE_INSENSITIVE
+        )
+        private val FARE_AFTER_UNIT: Pattern = Pattern.compile(
+            "\\b$CURRENCY\\s*[:\\-]?\\s*(\\d+(?:[.,]\\d+)?)",
+            Pattern.CASE_INSENSITIVE
+        )
+        private val FARE_CONTEXTUAL: Pattern = Pattern.compile(
+            "(?:fare|price|amount|أجرة|سعر|المبلغ|مبلغ|سِعر)\\s*[:\\-]?\\s*(\\d+(?:[.,]\\d+)?)",
+            Pattern.CASE_INSENSITIVE
+        )
+        private val TIME_WITH_UNIT: Pattern = Pattern.compile(
+            "(\\d+)\\s*(?:mins?|minutes?|min\\.?|m\\b|دقيقة|دقائق|دقيقه|دقايق|دقيقه|دق|د\\b)",
+            Pattern.CASE_INSENSITIVE
+        )
+        private val TIME_CONTEXTUAL: Pattern = Pattern.compile(
+            "(?:eta|pickup|arrive|arriving|away|في|بعد|تبعد)\\s*[:\\-]?\\s*(\\d+)",
+            Pattern.CASE_INSENSITIVE
+        )
+        private val WHITESPACE = Regex("\\s+")
+
         const val NOTIFICATION_CHANNEL_ID = "keemo_foreground_channel"
         const val NOTIFICATION_ID = 1001
 
@@ -979,12 +1060,16 @@ class JeenyAccessibilityService : AccessibilityService(),
         private val logBuffer = java.util.ArrayDeque<String>()
         private const val LOG_BUFFER_MAX = 400
 
+        // One formatter, reused (it was rebuilt for every log line).
+        // SimpleDateFormat isn't thread-safe, so it's only used inside the
+        // logBuffer lock.
+        private val stampFormat = java.text.SimpleDateFormat(
+            "HH:mm:ss.SSS", java.util.Locale.US
+        )
+
         fun logAndBuffer(level: Char, msg: String) {
-            val stamp = java.text.SimpleDateFormat(
-                "HH:mm:ss.SSS", java.util.Locale.US
-            ).format(java.util.Date())
-            val line = "$stamp $level $msg"
             synchronized(logBuffer) {
+                val line = "${stampFormat.format(java.util.Date())} $level $msg"
                 logBuffer.addLast(line)
                 while (logBuffer.size > LOG_BUFFER_MAX) logBuffer.removeFirst()
             }

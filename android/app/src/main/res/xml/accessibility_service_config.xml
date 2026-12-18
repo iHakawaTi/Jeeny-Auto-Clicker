@@ -10,6 +10,10 @@
         mark their Accept buttons as unimportant for accessibility.
       - com.android.chrome retained in packageNames so the HTML test mock
         still works for verification.
+      - notificationTimeout = 0: deliver every event straight away. With 100
+        Android held each event for up to 100ms before handing it to us,
+        so every order popup was seen that much later. The service now
+        coalesces bursts of events itself (see JeenyAccessibilityService).
 -->
 <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
     android:accessibilityEventTypes="typeWindowStateChanged|typeWindowContentChanged|typeWindowsChanged"
@@ -19,4 +23,4 @@
     android:canPerformGestures="true"
     android:packageNames="me.com.easytaxista,com.android.chrome"
     android:description="@string/accessibility_service_description"
-    android:notificationTimeout="100" />
+    android:notificationTimeout="0" />
